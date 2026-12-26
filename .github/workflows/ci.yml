@@ -1,0 +1,40 @@
+name: Bastion CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-eval:
+    name: Pytest & Zero-Trust Policy CLI Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run pytest suite (12 tests)
+        run: pytest -v
+
+      - name: Verify CLI policy allow & SSRF deny enforcement
+        run: |
+          python -m bastion.cli evaluate --tool http_fetch --args '{"url":"https://api.github.com/zen"}' --fail-on-deny
+          ! python -m bastion.cli evaluate --tool http_fetch --args '{"url":"http://169.254.169.254/latest/meta-data/"}' --fail-on-deny

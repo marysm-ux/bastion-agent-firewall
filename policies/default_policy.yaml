@@ -1,0 +1,64 @@
+policy_name: bastion-zero-trust-default
+default_action: DENY
+
+tools:
+  read_file:
+    allowed_roles: ["assistant", "researcher", "admin"]
+    risk_level: LOW
+    requires_human_approval: false
+    allow_extra_args: false
+    args:
+      path:
+        type: str
+        required: true
+        max_length: 260
+        guard: path
+        allowed_path_prefixes: ["/workspace", "docs", "reports"]
+
+  http_fetch:
+    allowed_roles: ["assistant", "researcher", "admin"]
+    risk_level: MEDIUM
+    requires_human_approval: false
+    allow_extra_args: false
+    args:
+      url:
+        type: str
+        required: true
+        max_length: 2048
+        guard: url
+        allowed_domains: ["api.github.com", "docs.python.org", "pypi.org"]
+      method:
+        type: str
+        required: false
+        allowed_values: ["GET", "HEAD"]
+
+  run_diagnostic:
+    allowed_roles: ["devops", "admin"]
+    risk_level: HIGH
+    requires_human_approval: true
+    allow_extra_args: false
+    args:
+      command:
+        type: str
+        required: true
+        max_length: 200
+        guard: shell
+
+  send_email:
+    allowed_roles: ["assistant", "admin"]
+    risk_level: HIGH
+    requires_human_approval: true
+    allow_extra_args: false
+    args:
+      to:
+        type: str
+        required: true
+        max_length: 254
+      subject:
+        type: str
+        required: true
+        max_length: 160
+      body:
+        type: str
+        required: true
+        max_length: 4000
