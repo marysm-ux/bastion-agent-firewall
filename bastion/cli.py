@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from bastion import __version__
+from bastion.injection import PromptInjectionDetector
 from bastion.models import Decision, ToolCallRequest
 from bastion.policy import PolicyEngine, default_zero_trust_policy, load_policy_from_yaml
 
@@ -24,6 +25,26 @@ def _serialize_eval(ev) -> Dict[str, Any]:
                 "severity": v.severity.value,
             }
             for v in ev.violations
+        ],
+    }
+
+
+def _serialize_injection(analysis) -> Dict[str, Any]:
+    return {
+        "decision": analysis.decision.value,
+        "risk_level": analysis.risk_level.value,
+        "risk_score": analysis.risk_score,
+        "evasion_signals": list(analysis.evasion_signals),
+        "decoded_payloads": list(analysis.decoded_payloads),
+        "normalized_preview": analysis.normalized_preview,
+        "reason": analysis.reason,
+        "elapsed_ms": analysis.elapsed_ms,
+        "matches": [
+            {
+                **asdict(m),
+                "severity": m.severity.value,
+            }
+            for m in analysis.matches
         ],
     }
 
@@ -60,6 +81,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--fail-on-deny",
         action="store_true",
         help="Return exit code 1 if any evaluated tool call is DENIED.",
+    )
+
+    inspect_cmd = sub.add_parser(
+        "inspect",
+        help="Inspect untrusted prompt or tool-output text for prompt injection and Unicode/Base64 evasion.",
+    )
+    inspect_cmd.add_argument("--text", type=str, default=None, help="Inline text string to inspect.")
+    inspect_cmd.add_argument("--file", type=Path, default=None, help="Path to a text file to inspect.")
+    inspect_cmd.add_argument(
+        "--deny-threshold",
+        type=float,
+        default=0.65,
+        help="Risk score threshold to return DENY (default: 0.65).",
+    )
+    inspect_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path.")
+    inspect_cmd.add_argument(
+        "--fail-on-deny",
+        action="store_true",
+        help="Return exit code 1 if the inspected input is DENIED.",
     )
 
     args = parser.parse_args(argv)
@@ -131,6 +171,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Policy evaluation report written to: {args.json_out}")
 
         if args.fail_on_deny and denied > 0:
+            return 1
+        return 0
+
+    if args.command == "inspect":
+        if args.file is not None:
+            if not args.file.is_file():
+                print(f"Error: input file '{args.file}' does not exist.", file=sys.stderr)
+                return 2
+            raw_text = args.file.read_text(encoding="utf-8-sig")
+        elif args.text is not None:
+            raw_text = args.text
+        else:
+            print("Error: specify either --text or --file.", file=sys.stderr)
+            return 2
+
+        detector = PromptInjectionDetector(deny_threshold=args.deny_threshold)
+        analysis = detector.analyze(raw_text)
+
+        evasion_str = ", ".join(analysis.evasion_signals) if analysis.evasion_signals else "none"
+        print(
+            f"Bastion Prompt Inspect | [{analysis.decision.value}] [{analysis.risk_level.value}] "
+            f"score={analysis.risk_score:.2f} | matches={len(analysis.matches)} | "
+            f"evasions=[{evasion_str}] ({analysis.elapsed_ms:.2f} ms)"
+        )
+        print(f"  {analysis.reason}")
+        for m in analysis.matches:
+            print(f"  - [{m.rule_id}] ({m.category} via {m.source_layer}): {m.excerpt}")
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(
+                json.dumps(_serialize_injection(analysis), indent=2) + "\n",
+                encoding="utf-8",
+            )
+            print(f"Prompt inspection report written to: {args.json_out}")
+
+        if args.fail_on_deny and analysis.decision == Decision.DENY:
             return 1
         return 0
 
