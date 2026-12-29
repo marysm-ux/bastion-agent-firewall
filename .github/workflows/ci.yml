@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test-and-eval:
-    name: Pytest (36), Zero-Trust Policy, Prompt-Injection & Egress DLP Gates
+    name: Pytest (48), Policy, Injection, DLP & Lethal Trifecta Trace Gates
     runs-on: ubuntu-latest
 
     steps:
@@ -31,7 +31,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run pytest suite (36 tests)
+      - name: Run pytest suite (48 tests)
         run: pytest -v
 
       - name: Verify CLI policy allow & SSRF deny enforcement
@@ -48,3 +48,7 @@ jobs:
         run: |
           python -m bastion.cli dlp --text "Status nominal." --canary BASTION_CANARY_CI001 --fail-on-deny
           ! python -m bastion.cli dlp --text "Leaked BASTION_CANARY_CI001" --canary BASTION_CANARY_CI001 --fail-on-deny
+
+      - name: Verify CLI multi-turn Lethal Trifecta block simulation
+        run: |
+          ! python -m bastion.cli simulate --scenario scenarios/lethal_trifecta_attack.json --json-out reports/sim_trace.json --fail-on-deny

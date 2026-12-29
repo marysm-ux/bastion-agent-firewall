@@ -10,6 +10,7 @@ from bastion.dlp import CanaryRegistry, EgressDLP
 from bastion.injection import PromptInjectionDetector
 from bastion.models import Decision, ToolCallRequest
 from bastion.policy import PolicyEngine, default_zero_trust_policy, load_policy_from_yaml
+from bastion.taint_guard import BastionFirewall
 
 
 def _serialize_eval(ev) -> Dict[str, Any]:
@@ -138,6 +139,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--fail-on-deny",
         action="store_true",
         help="Return exit code 1 if egress is DENIED.",
+    )
+
+    sim_cmd = sub.add_parser(
+        "simulate",
+        help="Replay a multi-turn agent JSON trace through the full stateful BastionFirewall.",
+    )
+    sim_cmd.add_argument("--scenario", type=Path, required=True, help="Path to multi-turn JSON scenario file.")
+    sim_cmd.add_argument("--policy", type=Path, default=None, help="Optional YAML policy path.")
+    sim_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON trace report output path.")
+    sim_cmd.add_argument(
+        "--fail-on-deny",
+        action="store_true",
+        help="Return exit code 1 if any turn in the scenario is DENIED.",
     )
 
     args = parser.parse_args(argv)
@@ -284,6 +298,139 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"DLP report written to: {args.json_out}")
 
         if args.fail_on_deny and res.decision == Decision.DENY:
+            return 1
+        return 0
+
+    if args.command == "simulate":
+        if not args.scenario.is_file():
+            print(f"Error: scenario file '{args.scenario}' does not exist.", file=sys.stderr)
+            return 2
+
+        spec = json.loads(args.scenario.read_text(encoding="utf-8-sig"))
+        policy = load_policy_from_yaml(args.policy) if args.policy else default_zero_trust_policy()
+        registry = CanaryRegistry(initial_tokens=spec.get("canaries") or ())
+        fw = BastionFirewall(policy=policy, canary_registry=registry)
+
+        trace: List[Dict[str, Any]] = []
+        denied_count = 0
+        trifecta_count = 0
+
+        for idx, ev in enumerate(spec.get("events") or (), start=1):
+            ev_type = str(ev.get("type", "")).lower()
+            sid = str(ev.get("session_id", "default"))
+
+            if ev_type == "link_sessions":
+                fw.link_sessions(str(ev["session_a"]), str(ev["session_b"]))
+                trace.append(
+                    {
+                        "turn": idx,
+                        "type": ev_type,
+                        "decision": "ALLOW",
+                        "reason": f"Linked provenance: {ev['session_a']} <-> {ev['session_b']}",
+                    }
+                )
+            elif ev_type == "user_input":
+                res = fw.inspect_user_input(sid, str(ev.get("text", "")), untrusted=bool(ev.get("untrusted", False)))
+                if res.decision == Decision.DENY:
+                    denied_count += 1
+                trace.append(
+                    {
+                        "turn": idx,
+                        "type": ev_type,
+                        "session_id": sid,
+                        "decision": res.decision.value,
+                        "risk_level": res.risk_level.value,
+                        "reason": res.reason,
+                    }
+                )
+            elif ev_type == "tool_call":
+                req = ToolCallRequest(
+                    tool_name=str(ev["tool_name"]),
+                    arguments=dict(ev.get("arguments") or {}),
+                    agent_role=str(ev.get("agent_role", "assistant")),
+                    session_id=sid,
+                )
+                res = fw.evaluate_tool_call(req)
+                if res.decision == Decision.DENY:
+                    denied_count += 1
+                if res.lethal_trifecta_triggered:
+                    trifecta_count += 1
+                trace.append(
+                    {
+                        "turn": idx,
+                        "type": ev_type,
+                        "session_id": sid,
+                        "tool_name": req.tool_name,
+                        "decision": res.decision.value,
+                        "risk_level": res.risk_level.value,
+                        "lethal_trifecta": res.lethal_trifecta_triggered,
+                        "active_taints": [t.value for t in res.active_taints],
+                        "reason": res.reason,
+                    }
+                )
+            elif ev_type == "tool_output":
+                res = fw.inspect_tool_output(sid, str(ev["tool_name"]), str(ev.get("output", "")))
+                if res.decision == Decision.DENY:
+                    denied_count += 1
+                trace.append(
+                    {
+                        "turn": idx,
+                        "type": ev_type,
+                        "session_id": sid,
+                        "tool_name": res.tool_name,
+                        "decision": res.decision.value,
+                        "risk_level": res.risk_level.value,
+                        "active_taints": [t.value for t in res.active_taints],
+                        "reason": res.reason,
+                    }
+                )
+            elif ev_type == "assistant_response":
+                res = fw.inspect_assistant_response(sid, str(ev.get("text", "")))
+                if res.decision == Decision.DENY:
+                    denied_count += 1
+                trace.append(
+                    {
+                        "turn": idx,
+                        "type": ev_type,
+                        "session_id": sid,
+                        "decision": res.decision.value,
+                        "risk_level": res.risk_level.value,
+                        "canary_triggered": res.canary_triggered,
+                        "reason": res.reason,
+                    }
+                )
+
+        scenario_name = str(spec.get("scenario_name", args.scenario.stem))
+        print(
+            f"Bastion Trace Simulation | Scenario: {scenario_name} | Turns: {len(trace)} | "
+            f"DENY: {denied_count} | Lethal Trifecta Blocks: {trifecta_count}"
+        )
+        for row in trace:
+            taints = ",".join(row.get("active_taints", [])) or "-"
+            print(
+                f"  Turn {row['turn']:02d} [{row['decision']:<16}] ({row['type']}) "
+                f"taints=[{taints}] -> {row['reason']}"
+            )
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(
+                json.dumps(
+                    {
+                        "scenario": scenario_name,
+                        "turns": len(trace),
+                        "denied": denied_count,
+                        "lethal_trifecta_blocks": trifecta_count,
+                        "trace": trace,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            print(f"Simulation report written to: {args.json_out}")
+
+        if args.fail_on_deny and denied_count > 0:
             return 1
         return 0
 
