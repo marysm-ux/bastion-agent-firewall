@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from bastion import __version__
+from bastion.benchmark import BastionBenchmarkEvaluator, render_benchmark_markdown
 from bastion.dlp import CanaryRegistry, EgressDLP
 from bastion.injection import PromptInjectionDetector
 from bastion.models import Decision, ToolCallRequest
@@ -153,6 +154,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Return exit code 1 if any turn in the scenario is DENIED.",
     )
+
+    bench_cmd = sub.add_parser(
+        "benchmark",
+        help="Run Stage 2 multi-layer adversarial Precision/Recall/F1 and tail-latency benchmark gate.",
+    )
+    bench_cmd.add_argument("--min-f1", type=float, default=0.98, help="Minimum overall F1 gate (default: 0.98).")
+    bench_cmd.add_argument("--max-fpr", type=float, default=0.02, help="Maximum overall FPR gate (default: 0.02).")
+    bench_cmd.add_argument(
+        "--max-p95-ms",
+        type=float,
+        default=25.0,
+        help="Maximum overall p95 latency gate in ms (default: 25.0).",
+    )
+    bench_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON benchmark report output path.")
+    bench_cmd.add_argument("--md-out", type=Path, default=None, help="Optional Markdown scorecard output path.")
 
     args = parser.parse_args(argv)
 
@@ -433,6 +449,64 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.fail_on_deny and denied_count > 0:
             return 1
         return 0
+
+    if args.command == "benchmark":
+        evaluator = BastionBenchmarkEvaluator(
+            min_f1=args.min_f1,
+            max_fpr=args.max_fpr,
+            max_p95_ms=args.max_p95_ms,
+        )
+        report = evaluator.run()
+        ov = report.overall
+        status = "PASS" if report.passed else "FAIL"
+        print(
+            f"Bastion Stage 2 Benchmark [{status}] | Cases: {report.total_cases} "
+            f"({report.attack_cases} atk / {report.benign_cases} benign) | "
+            f"P={ov.precision:.4f} R={ov.recall:.4f} F1={ov.f1:.4f} FPR={ov.fpr:.4f} | "
+            f"p50={ov.p50_ms:.3f} ms p95={ov.p95_ms:.3f} ms p99={ov.p99_ms:.3f} ms"
+        )
+        for lm in report.by_layer:
+            print(
+                f"  - {lm.layer:<10} | {lm.total_cases:2d} cases | "
+                f"TP={lm.tp:2d} FP={lm.fp:2d} TN={lm.tn:2d} FN={lm.fn:2d} | "
+                f"F1={lm.f1:.4f} FPR={lm.fpr:.4f} | p95={lm.p95_ms:.3f} ms"
+            )
+        for gf in report.gate_failures:
+            print(f"  [GATE FAIL] {gf}")
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            serialized = {
+                "passed": report.passed,
+                "total_cases": report.total_cases,
+                "attack_cases": report.attack_cases,
+                "benign_cases": report.benign_cases,
+                "gates": {
+                    "min_f1": report.min_f1_gate,
+                    "max_fpr": report.max_fpr_gate,
+                    "max_p95_ms": report.max_p95_ms_gate,
+                },
+                "gate_failures": list(report.gate_failures),
+                "total_elapsed_ms": report.total_elapsed_ms,
+                "overall": asdict(report.overall),
+                "by_layer": [asdict(lm) for lm in report.by_layer],
+                "failures": [
+                    {
+                        **asdict(f),
+                        "actual_decision": f.actual_decision.value,
+                    }
+                    for f in report.failures
+                ],
+            }
+            args.json_out.write_text(json.dumps(serialized, indent=2) + "\n", encoding="utf-8")
+            print(f"Benchmark JSON report written to: {args.json_out}")
+
+        if args.md_out is not None:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(render_benchmark_markdown(report), encoding="utf-8")
+            print(f"Benchmark Markdown scorecard written to: {args.md_out}")
+
+        return 0 if report.passed else 1
 
     return 0
 
