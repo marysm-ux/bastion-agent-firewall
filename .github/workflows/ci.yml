@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test-and-eval:
-    name: Pytest (60), Policy, Injection, DLP, Lethal Trifecta & Stage 2 Benchmark Gates
+    name: Pytest (72), CLI Security Gates, Stage 2 Benchmark & FastAPI Proxy
     runs-on: ubuntu-latest
 
     steps:
@@ -31,7 +31,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run pytest suite (60 tests)
+      - name: Run pytest suite (72 tests)
         run: pytest -v
 
       - name: Verify CLI policy allow & SSRF deny enforcement

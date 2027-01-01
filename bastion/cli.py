@@ -170,6 +170,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bench_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON benchmark report output path.")
     bench_cmd.add_argument("--md-out", type=Path, default=None, help="Optional Markdown scorecard output path.")
 
+    serve_cmd = sub.add_parser(
+        "serve",
+        help="Launch the Bastion FastAPI guardrail gateway and OpenAI-compatible proxy.",
+    )
+    serve_cmd.add_argument("--host", type=str, default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    serve_cmd.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000).")
+    serve_cmd.add_argument("--policy", type=Path, default=None, help="Optional YAML policy path.")
+    serve_cmd.add_argument("--burst", type=int, default=30, help="Token bucket burst capacity (default: 30).")
+    serve_cmd.add_argument("--refill-rate", type=float, default=2.0, help="Token refill rate per second (default: 2.0).")
+    serve_cmd.add_argument(
+        "--strict-egress-block",
+        action="store_true",
+        help="Return HTTP 403 instead of redacting when critical secrets appear in assistant responses.",
+    )
+
     args = parser.parse_args(argv)
 
     if args.command == "evaluate":
@@ -507,6 +522,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"Benchmark Markdown scorecard written to: {args.md_out}")
 
         return 0 if report.passed else 1
+
+    if args.command == "serve":
+        import uvicorn
+        from bastion.proxy import create_app
+
+        policy = load_policy_from_yaml(args.policy) if args.policy else default_zero_trust_policy()
+        api_app = create_app(
+            policy=policy,
+            rate_limit_capacity=args.burst,
+            rate_limit_refill_per_sec=args.refill_rate,
+            strict_egress_block=args.strict_egress_block,
+        )
+        uvicorn.run(api_app, host=args.host, port=args.port)
+        return 0
 
     return 0
 
