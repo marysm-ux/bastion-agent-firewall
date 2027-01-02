@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test-and-eval:
-    name: Pytest (72), CLI Security Gates, Stage 2 Benchmark & FastAPI Proxy
+    name: Pytest (84), Policy, Injection, DLP, Taint, Benchmark, Proxy & MCP Gates
     runs-on: ubuntu-latest
 
     steps:
@@ -31,7 +31,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Run pytest suite (72 tests)
+      - name: Run pytest suite (84 tests)
         run: pytest -v
 
       - name: Verify CLI policy allow & SSRF deny enforcement
@@ -52,6 +52,10 @@ jobs:
       - name: Verify CLI multi-turn Lethal Trifecta block simulation
         run: |
           ! python -m bastion.cli simulate --scenario scenarios/lethal_trifecta_attack.json --json-out reports/sim_trace.json --fail-on-deny
+
+      - name: Verify CLI MCP tool-poisoning & homoglyph shadowing gate
+        run: |
+          ! python -m bastion.cli mcp-scan --catalog scenarios/mcp_poisoned_catalog.json --json-out reports/mcp_scan.json --fail-on-deny
 
       - name: Run Stage 2 Multi-Layer Precision/Recall/F1 & Tail-Latency Benchmark Gate
         run: |

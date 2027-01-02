@@ -12,6 +12,7 @@ from bastion.injection import PromptInjectionDetector
 from bastion.models import Decision, ToolCallRequest
 from bastion.policy import PolicyEngine, default_zero_trust_policy, load_policy_from_yaml
 from bastion.taint_guard import BastionFirewall
+from bastion.mcp_guard import MCPFirewall
 
 
 def _serialize_eval(ev) -> Dict[str, Any]:
@@ -183,6 +184,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--strict-egress-block",
         action="store_true",
         help="Return HTTP 403 instead of redacting when critical secrets appear in assistant responses.",
+    )
+
+    mcp_cmd = sub.add_parser(
+        "mcp-scan",
+        help="Scan an MCP tools/list JSON catalog for tool poisoning, homoglyph shadowing, and rug-pull drift.",
+    )
+    mcp_cmd.add_argument("--catalog", type=Path, required=True, help="Path to MCP catalog JSON file.")
+    mcp_cmd.add_argument("--server", type=str, default=None, help="Optional MCP server ID override.")
+    mcp_cmd.add_argument("--pin-file", type=Path, default=None, help="Optional JSON pinfile to load/update Merkle roots.")
+    mcp_cmd.add_argument("--json-out", type=Path, default=None, help="Optional JSON report output path.")
+    mcp_cmd.add_argument(
+        "--fail-on-deny",
+        action="store_true",
+        help="Return exit code 1 if any MCP tool is blocked or rug-pulled.",
     )
 
     args = parser.parse_args(argv)
@@ -535,6 +550,67 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             strict_egress_block=args.strict_egress_block,
         )
         uvicorn.run(api_app, host=args.host, port=args.port)
+        return 0
+
+    if args.command == "mcp-scan":
+        if not args.catalog.is_file():
+            print(f"Error: MCP catalog file '{args.catalog}' does not exist.", file=sys.stderr)
+            return 2
+
+        raw_cat = json.loads(args.catalog.read_text(encoding="utf-8-sig"))
+        server_id = args.server or str(raw_cat.get("server_id") or args.catalog.stem)
+        tools = raw_cat.get("tools") if isinstance(raw_cat, dict) else raw_cat
+        if not isinstance(tools, list):
+            print("Error: MCP catalog must contain a 'tools' list.", file=sys.stderr)
+            return 2
+
+        mcp_fw = MCPFirewall()
+        if args.pin_file is not None and args.pin_file.is_file():
+            mcp_fw.load_pins_file(args.pin_file)
+
+        rep = mcp_fw.inspect_tools_list(server_id=server_id, tools=tools)
+        if args.pin_file is not None:
+            mcp_fw.save_pins_file(args.pin_file)
+
+        print(
+            f"Bastion MCP Catalog Scan | Server: {rep.server_id} | [{rep.decision.value}] "
+            f"Allowed: {rep.allowed_count}/{rep.total_tools} | Blocked: {rep.blocked_count} | "
+            f"Rug-Pull: {rep.rug_pull_detected} | Merkle: {rep.merkle_root[:16]}... ({rep.elapsed_ms:.2f} ms)"
+        )
+        for b in rep.blocked_tools:
+            first_msg = b.violations[0].message if b.violations else "Blocked"
+            print(f"  [BLOCKED] tool={b.tool_name!r} ({b.risk_level.value}) -> {first_msg}")
+
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            serialized = {
+                "server_id": rep.server_id,
+                "decision": rep.decision.value,
+                "risk_level": rep.risk_level.value,
+                "merkle_root": rep.merkle_root,
+                "total_tools": rep.total_tools,
+                "allowed_count": rep.allowed_count,
+                "blocked_count": rep.blocked_count,
+                "rug_pull_detected": rep.rug_pull_detected,
+                "safe_tools": list(rep.safe_tools),
+                "blocked_tools": [
+                    {
+                        "tool_name": b.tool_name,
+                        "canonical_name": b.canonical_name,
+                        "fingerprint": b.fingerprint,
+                        "rug_pull_detected": b.rug_pull_detected,
+                        "shadowing_detected": b.shadowing_detected,
+                        "violations": [{**asdict(v), "severity": v.severity.value} for v in b.violations],
+                    }
+                    for b in rep.blocked_tools
+                ],
+                "elapsed_ms": rep.elapsed_ms,
+            }
+            args.json_out.write_text(json.dumps(serialized, indent=2) + "\n", encoding="utf-8")
+            print(f"MCP scan report written to: {args.json_out}")
+
+        if args.fail_on_deny and rep.decision == Decision.DENY:
+            return 1
         return 0
 
     return 0

@@ -12,6 +12,7 @@ from bastion import __version__
 from bastion.gateway_controls import AuditLogRingBuffer, TokenBucketRateLimiter
 from bastion.models import Decision, FirewallPolicy, RiskLevel, ToolCallRequest
 from bastion.taint_guard import BastionFirewall
+from bastion.mcp_guard import MCPFirewall
 
 EXEMPT_PATHS = frozenset({"/health", "/metrics", "/docs", "/redoc", "/openapi.json"})
 UpstreamHandler = Callable[[Dict[str, Any]], Dict[str, Any]]
@@ -56,6 +57,18 @@ class ChatMessage(BaseModel):
     name: Optional[str] = None
     tool_call_id: Optional[str] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
+
+
+class MCPCatalogPayload(BaseModel):
+    server_id: str = Field(..., min_length=1)
+    tools: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class MCPRPCPayload(BaseModel):
+    server_id: str = Field(default="default")
+    session_id: str = Field(default="default")
+    agent_role: str = Field(default="assistant")
+    rpc: Dict[str, Any] = Field(...)
 
 
 class ChatCompletionRequest(BaseModel):
@@ -151,7 +164,9 @@ def create_app(
         ),
     )
 
+    mcp_firewall = MCPFirewall(firewall=firewall)
     app.state.firewall = firewall
+    app.state.mcp_firewall = mcp_firewall
     app.state.limiter = limiter
     app.state.audit_log = audit_log
     app.state.strict_egress_block = strict_egress_block
@@ -652,6 +667,73 @@ def create_app(
             "elapsed_ms": elapsed_ms,
         }
         return upstream_resp
+
+    @app.post("/v1/mcp/inspect-catalog")
+    def inspect_mcp_catalog(payload: MCPCatalogPayload) -> Dict[str, Any]:
+        cat = mcp_firewall.inspect_tools_list(server_id=payload.server_id, tools=payload.tools)
+        audit_log.record_security_event(
+            endpoint="/v1/mcp/inspect-catalog",
+            session_id=f"mcp:{payload.server_id}",
+            decision=cat.decision.value,
+            risk_level=cat.risk_level.value,
+            reason=(
+                f"Blocked {cat.blocked_count}/{cat.total_tools} MCP tool(s) from '{payload.server_id}'."
+                if cat.blocked_count
+                else f"Pinned {cat.allowed_count} clean MCP tool(s) from '{payload.server_id}'."
+            ),
+            latency_ms=cat.elapsed_ms,
+        )
+        return {
+            "server_id": cat.server_id,
+            "decision": cat.decision.value,
+            "risk_level": cat.risk_level.value,
+            "merkle_root": cat.merkle_root,
+            "total_tools": cat.total_tools,
+            "allowed_count": cat.allowed_count,
+            "blocked_count": cat.blocked_count,
+            "rug_pull_detected": cat.rug_pull_detected,
+            "safe_tools": list(cat.safe_tools),
+            "blocked_tools": [
+                {
+                    "tool_name": b.tool_name,
+                    "canonical_name": b.canonical_name,
+                    "fingerprint": b.fingerprint,
+                    "decision": b.decision.value,
+                    "risk_level": b.risk_level.value,
+                    "rug_pull_detected": b.rug_pull_detected,
+                    "shadowing_detected": b.shadowing_detected,
+                    "violations": [{**asdict(v), "severity": v.severity.value} for v in b.violations],
+                }
+                for b in cat.blocked_tools
+            ],
+            "elapsed_ms": cat.elapsed_ms,
+        }
+
+    @app.post("/v1/mcp/rpc")
+    def intercept_mcp_rpc(payload: MCPRPCPayload) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        resp = mcp_firewall.handle_jsonrpc_message(
+            rpc=payload.rpc,
+            server_id=payload.server_id,
+            session_id=payload.session_id,
+            agent_role=payload.agent_role,
+        )
+        meta = resp.get("x_bastion") or {}
+        audit_log.record_security_event(
+            endpoint="/v1/mcp/rpc",
+            session_id=payload.session_id,
+            decision=str(meta.get("decision", Decision.ALLOW.value)),
+            risk_level=str(meta.get("risk_level", RiskLevel.LOW.value)),
+            reason=str(meta.get("reason", f"MCP RPC stage={meta.get('stage', 'unknown')}")),
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            tool_name=str((payload.rpc.get("params") or {}).get("name") or "") or None,
+        )
+        return resp
+
+    @app.get("/v1/mcp/servers")
+    def list_mcp_servers() -> Dict[str, Any]:
+        servers = mcp_firewall.list_servers()
+        return {"count": len(servers), "servers": servers}
 
     return app
 
